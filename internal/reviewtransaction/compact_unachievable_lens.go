@@ -3,6 +3,7 @@ package reviewtransaction
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -146,6 +147,15 @@ type CompactUnachievableLensWithdrawalRequest struct {
 //     retract" answer instead of an error it would have to distinguish from
 //     a real problem.
 //
+// When a declaration IS removed and the slot holds no admitted result, the
+// withdrawn slot's OpenCode dispatch reservation is released in the same
+// authority-locked mutation window (issue #6358): a relay that died after
+// reserving the slot but before any capture would otherwise keep the slot
+// reserved forever, and the withdrawal -- the documented recovery for that
+// state -- must restore the slot so the relaunch can claim it. The release
+// runs before the record write, so a release failure leaves the authority
+// unmutated and the whole withdrawal retryable.
+//
 // The one case that DOES refuse despite a current binding and a matched
 // SubjectHash is the slot now holding a real admitted result: that already
 // answers the slot, and withdrawing the stale declaration underneath it
@@ -216,6 +226,9 @@ func (store CompactStore) WithdrawUnachievableLensAttempt(ctx context.Context, r
 		return false, activeErr
 	} else if found {
 		return false, errors.New("this lens slot now holds a captured reviewer result; run gentle-ai review status --cwd <repo> --contract gentle-ai.review-integration/v2 --next-transition to see its admitted artifact and continue")
+	}
+	if err := store.releaseOpenCodeLensDispatchSlot(state.CapturePhaseRevision, state.InitialSnapshot.Identity, state.UnachievableLensAttempts[index].Lens); err != nil {
+		return false, fmt.Errorf("release the retracted lens dispatch slot: %w", err)
 	}
 	next := cloneCompactStateInitialAtomicStart(state)
 	next.UnachievableLensAttempts = append(append([]CompactUnachievableLensAttempt{}, state.UnachievableLensAttempts[:index]...), state.UnachievableLensAttempts[index+1:]...)

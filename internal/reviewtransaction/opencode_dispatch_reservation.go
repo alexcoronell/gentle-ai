@@ -82,8 +82,7 @@ func (store CompactStore) ReserveOpenCodeLensDispatch(ctx context.Context, subje
 	}
 	defer root.Close()
 
-	key := sha256.Sum256([]byte(subject.AuthorityRevision + "\x00" + subject.TargetIdentity + "\x00" + subject.Lens))
-	slot := hex.EncodeToString(key[:])
+	slot := openCodeLensDispatchSlotKey(subject.AuthorityRevision, subject.TargetIdentity, subject.Lens)
 	if err := root.Mkdir(slot, 0o700); errors.Is(err, os.ErrExist) {
 		return ErrOpenCodeLensDispatchReserved
 	} else if err != nil {
@@ -103,6 +102,63 @@ func (store CompactStore) ReserveOpenCodeLensDispatch(ctx context.Context, subje
 		}
 	}
 	return nil
+}
+
+// openCodeLensDispatchSlotKey derives the on-disk reservation name for one
+// lens slot. The key is lens-wide, which is safe because selected lenses are
+// canonical and unique (atomic START and agent selection both reject a
+// duplicated lens) and declarations are unique per SelectedOrder, so two
+// live bindings for one lens slot are unreachable.
+func openCodeLensDispatchSlotKey(revision, identity, lens string) string {
+	key := sha256.Sum256([]byte(revision + "\x00" + identity + "\x00" + lens))
+	return hex.EncodeToString(key[:])
+}
+
+// releaseOpenCodeLensDispatchSlot removes the on-disk reservation for one
+// lens slot so a dispatch whose outcome ended without a capture (issue
+// #6358: the relay died after ReserveOpenCodeLensDispatch authorized the
+// slot but before any capture reached the authority) can be reserved again.
+// It must run under the authority lock the withdrawal already holds, so the
+// release and the declaration retraction cannot interleave with a new
+// reservation. A missing dispatch directory or missing slot is the no-op the
+// withdrawal already documents; a successful capture makes the slot stale on
+// its own, so no success path releases anything.
+func (store CompactStore) releaseOpenCodeLensDispatchSlot(revision, identity, lens string) error {
+	if store.repo == "" || store.maintenanceLockPath == "" || validateLineageID(store.lineageID) != nil {
+		return ErrOpenCodeLensDispatchStale
+	}
+	common := filepath.Dir(filepath.Dir(store.maintenanceLockPath))
+	lineage := filepath.Join("gentle-ai", "review-transactions", "v2", store.lineageID)
+	if store.Dir != filepath.Join(common, lineage) {
+		return ErrOpenCodeLensDispatchStale
+	}
+	lineageRoot, err := openOpenCodeLensDispatchRoot(store.Dir, false)
+	if err != nil {
+		return err
+	}
+	defer lineageRoot.Close()
+	dir := filepath.Join(store.Dir, openCodeLensDispatchDirectory)
+	if _, err := lineageRoot.Stat(openCodeLensDispatchDirectory); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := repairAndValidatePrivateRARDirectory(dir); err != nil {
+		return err
+	}
+	root, err := openOpenCodeLensDispatchRoot(dir, true)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(openCodeLensDispatchSlotKey(revision, identity, lens)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return SyncReviewDirectory(dir)
 }
 
 func openOpenCodeLensDispatchRoot(dir string, private bool) (*os.Root, error) {
